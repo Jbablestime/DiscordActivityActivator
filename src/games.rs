@@ -333,12 +333,65 @@ pub fn staged_exe_path(staged_root: &Path, app_id: &str, raw_exe: &str) -> Resul
 }
 
 pub fn start_game(game: &GameEntry) -> Result<ActiveProcess, String> {
+    start_exe(&game.id, &game.name, game.current_exe())
+}
+
+pub fn custom_exe_from_path(path: &Path) -> Option<String> {
+    let file = path.file_name()?.to_str()?;
+    if let Some(dir) = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        let with_dir = format!("{dir}/{file}");
+        if let Ok(parts) = sanitize_rel_parts(&with_dir) {
+            return Some(parts.join("/"));
+        }
+    }
+    sanitize_rel_parts(file).ok().map(|parts| parts.join("/"))
+}
+
+pub fn custom_exe_target(raw_exe: &str, raw_title: &str) -> Result<(String, ExeTarget), String> {
+    let trimmed = raw_exe.trim();
+    let parts = sanitize_rel_parts(trimmed)?;
+    let mut name = parts.join("/");
+    let last = parts.last().copied().unwrap_or_default();
+    if !last.to_ascii_lowercase().ends_with(".exe") {
+        name.push_str(".exe");
+    }
+
+    let title = raw_title.trim();
+    let display_name = if !title.is_empty() {
+        title.to_owned()
+    } else {
+        Path::new(&name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom Game")
+            .to_owned()
+    };
+
+    Ok((
+        display_name,
+        ExeTarget {
+            name,
+            arguments: None,
+        },
+    ))
+}
+
+pub fn start_custom_exe(raw_exe: &str, raw_title: &str) -> Result<ActiveProcess, String> {
+    let (display_name, exe) = custom_exe_target(raw_exe, raw_title)?;
+    start_exe("custom", &display_name, &exe)
+}
+
+fn start_exe(app_id: &str, game_name: &str, exe: &ExeTarget) -> Result<ActiveProcess, String> {
     let self_exe =
         std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
-    let exe = game.current_exe().clone();
     let root = staged_root();
-    let target = staged_exe_path(&root, &game.id, &exe.name)?;
-    let staged_dir = root.join(&game.id);
+    let target = staged_exe_path(&root, app_id, &exe.name)?;
+    let staged_dir = root.join(app_id);
 
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -351,7 +404,7 @@ pub fn start_game(game: &GameEntry) -> Result<ActiveProcess, String> {
 
     let mut cmd = Command::new(&target);
     cmd.env(STUB_ENV, "1");
-    cmd.env(STUB_TITLE_ENV, &game.name);
+    cmd.env(STUB_TITLE_ENV, game_name);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -367,9 +420,9 @@ pub fn start_game(game: &GameEntry) -> Result<ActiveProcess, String> {
         .map_err(|e| format!("Failed to launch {}: {e}", exe.name))?;
 
     Ok(ActiveProcess {
-        app_id: game.id.clone(),
-        game_name: game.name.clone(),
-        exe,
+        app_id: app_id.to_owned(),
+        game_name: game_name.to_owned(),
+        exe: exe.clone(),
         started_at: Instant::now(),
         child,
         staged_dir,
@@ -450,6 +503,32 @@ mod tests {
         assert!(staged_exe_path(base, "12345", "../cmd.exe").is_err());
         assert!(staged_exe_path(base, "12345", "C:/Windows/cmd.exe").is_err());
         assert!(staged_exe_path(base, "../bad", "game.exe").is_err());
+    }
+
+    #[test]
+    fn custom_exe_normalizes_extension_title_and_rejects_traversal() {
+        let (title, exe) = custom_exe_target("WARDOGS", "").unwrap();
+        assert_eq!(title, "WARDOGS");
+        assert_eq!(exe.name, "WARDOGS.exe");
+
+        let (title, exe) =
+            custom_exe_target(r"Wardogs\Binaries\Win64\Wardogs-Win64-Shipping.exe", "WARDOGS")
+                .unwrap();
+        assert_eq!(title, "WARDOGS");
+        assert_eq!(exe.name, "Wardogs/Binaries/Win64/Wardogs-Win64-Shipping.exe");
+
+        assert!(custom_exe_target("", "").is_err());
+        assert!(custom_exe_target("../WARDOGS.exe", "").is_err());
+        assert!(custom_exe_target("C:\\WARDOGS.exe", "").is_err());
+
+        assert_eq!(
+            custom_exe_from_path(Path::new(r"C:\Games\WARDOGS\WARDOGS.exe")).as_deref(),
+            Some("WARDOGS/WARDOGS.exe")
+        );
+        assert_eq!(
+            custom_exe_from_path(Path::new(r"D:\WARDOGS.exe")).as_deref(),
+            Some("WARDOGS.exe")
+        );
     }
 
     #[test]

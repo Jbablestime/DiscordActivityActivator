@@ -4,6 +4,7 @@ mod games;
 
 use eframe::egui;
 use games::{ActiveProcess, GameEntry};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
@@ -30,10 +31,13 @@ struct GamePlayerApp {
     games: Vec<GameEntry>,
     filtered: Vec<usize>,
     query: String,
+    custom_exe: String,
+    custom_title: String,
     active: Option<ActiveProcess>,
     error: Option<String>,
     fetching: bool,
     fetch_rx: Option<Receiver<Result<Vec<GameEntry>, String>>>,
+    browse_rx: Option<Receiver<Option<PathBuf>>>,
     focused_search: bool,
 }
 
@@ -43,10 +47,13 @@ impl GamePlayerApp {
             games: Vec::new(),
             filtered: Vec::new(),
             query: String::new(),
+            custom_exe: String::new(),
+            custom_title: String::new(),
             active: None,
             error: None,
             fetching: false,
             fetch_rx: None,
+            browse_rx: None,
             focused_search: false,
         };
 
@@ -103,6 +110,34 @@ impl GamePlayerApp {
         }
     }
 
+    fn play_custom(&mut self) {
+        self.stop_active();
+        match games::start_custom_exe(&self.custom_exe, &self.custom_title) {
+            Ok(proc) => {
+                self.error = None;
+                self.active = Some(proc);
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn start_browse(&mut self, ctx: &egui::Context) {
+        if self.browse_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        self.browse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let picked = rfd::FileDialog::new()
+                .set_title("Select executable to mimic")
+                .add_filter("Windows Executables", &["exe"])
+                .pick_file();
+            let _ = tx.send(picked);
+            ctx.request_repaint();
+        });
+    }
+
     fn stop_active(&mut self) {
         if let Some(mut proc) = self.active.take() {
             proc.stop();
@@ -124,6 +159,24 @@ impl eframe::App for GamePlayerApp {
                     self.refilter();
                 }
                 Err(err) => self.error = Some(err),
+            }
+        }
+
+        if let Some(rx) = &self.browse_rx
+            && let Ok(picked) = rx.try_recv()
+        {
+            self.browse_rx = None;
+            if let Some(path) = picked {
+                match games::custom_exe_from_path(&path) {
+                    Some(rel) => {
+                        self.error = None;
+                        self.custom_exe = rel;
+                    }
+                    None => {
+                        self.error =
+                            Some("Selected filename contains unsupported characters.".to_owned());
+                    }
+                }
             }
         }
 
@@ -187,6 +240,47 @@ impl eframe::App for GamePlayerApp {
             }
             if query_changed {
                 self.refilter();
+            }
+
+            ui.add_space(4.0);
+            let mut play_custom = false;
+            let mut browse_clicked = false;
+            ui.horizontal(|ui| {
+                ui.label("Custom:");
+                let can_play_custom = !self.custom_exe.trim().is_empty();
+                let browsing = self.browse_rx.is_some();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    play_custom = ui
+                        .add_enabled(can_play_custom, egui::Button::new("Play"))
+                        .clicked();
+                    browse_clicked = ui
+                        .add_enabled(!browsing, egui::Button::new("Browse..."))
+                        .on_hover_text("Pick an .exe file via Windows Explorer")
+                        .clicked();
+                    let title_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_title)
+                            .hint_text("Title (optional)")
+                            .desired_width(95.0),
+                    );
+                    let exe_resp = ui.add_sized(
+                        [ui.available_width(), ui.spacing().interact_size.y],
+                        egui::TextEdit::singleline(&mut self.custom_exe)
+                            .hint_text("e.g. WARDOGS.exe or bin/game.exe"),
+                    );
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if can_play_custom
+                        && enter_pressed
+                        && (exe_resp.lost_focus() || title_resp.lost_focus())
+                    {
+                        play_custom = true;
+                    }
+                });
+            });
+            if browse_clicked {
+                self.start_browse(ui.ctx());
+            }
+            if play_custom {
+                self.play_custom();
             }
 
             if let Some(err) = self.error.clone() {
