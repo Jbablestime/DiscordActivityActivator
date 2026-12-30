@@ -1,6 +1,6 @@
 # DiscordActivityActivator
 
-A lightweight Rust desktop GUI for Windows that mimics Discord game activity for any title in Discord's detectable games catalog—without needing the actual game installed.
+A lightweight Rust desktop GUI for Windows that mimics Discord game activity for any title in Discord's detectable games catalog; without needing the actual game installed.
 
 ## Features
 
